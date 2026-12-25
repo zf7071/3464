@@ -1,0 +1,160 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Build APK
+        run: |
+          set -e
+          mkdir -p src/me/qian/animtest
+          cat > src/me/qian/animtest/Hook.java <<'EOF'
+          package me.qian.animtest;
+
+          import android.graphics.Matrix;
+          import android.os.SystemClock;
+          import android.view.SurfaceControl;
+          import de.robv.android.xposed.*;
+          import de.robv.android.xposed.callbacks.XC_LoadPackage;
+          import java.lang.reflect.Method;
+          import java.util.HashSet;
+
+          public class Hook implements IXposedHookLoadPackage {
+              private static final String TAG = "AnimTest: ";
+              private final HashSet<String> seen = new HashSet<String>();
+              private final float[] v = new float[9];
+              private Method persp, deform, stop, getProp;
+              private long readAt;
+              private int mode, type = 4, style = 0, logged;
+              private float k = 0.0001f;
+
+              @Override
+              public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lp) throws Throwable {
+                  if (!"com.bbk.launcher2".equals(lp.packageName)) return;
+                  Class<?> tx = SurfaceControl.Transaction.class;
+                  persp = find(tx, "setPerspective", SurfaceControl.class, float.class, float.class);
+                  deform = find(tx, "setWindowDeformParams", SurfaceControl.class, int.class, int.class,
+                          float.class, float.class, int.class, float.class);
+                  stop = find(tx, "stopWindowDeform", SurfaceControl.class);
+                  getProp = Class.forName("android.os.SystemProperties").getMethod("get", String.class, String.class);
+                  Method m = tx.getDeclaredMethod("setMatrix", SurfaceControl.class, Matrix.class, float[].class);
+                  XposedBridge.hookMethod(m, new XC_MethodHook() {
+                      @Override
+                      protected void afterHookedMethod(MethodHookParam p) {
+                          try {
+                              apply(p.thisObject, (SurfaceControl) p.args[0], (Matrix) p.args[1]);
+                          } catch (Throwable t) {
+                              if (logged++ < 300) XposedBridge.log(TAG + t);
+                          }
+                      }
+                  });
+                  XposedBridge.log(TAG + "loaded, perspective=" + (persp != null) + " deform=" + (deform != null));
+              }
+
+              private Method find(Class<?> c, String name, Class<?>... args) {
+                  try {
+                      Method m = c.getDeclaredMethod(name, args);
+                      m.setAccessible(true);
+                      return m;
+                  } catch (NoSuchMethodException e) {
+                      XposedBridge.log(TAG + "missing " + name);
+                      return null;
+                  }
+              }
+
+              private String prop(String key, String def) throws Exception {
+                  return (String) getProp.invoke(null, "debug.animtest." + key, def);
+              }
+
+              private synchronized void apply(Object tx, SurfaceControl sc, Matrix matrix) throws Exception {
+                  long now = SystemClock.uptimeMillis();
+                  if (now - readAt > 500) {
+                      readAt = now;
+                      mode = Integer.parseInt(prop("mode", "0"));
+                      type = Integer.parseInt(prop("type", "4"));
+                      style = Integer.parseInt(prop("style", "0"));
+                      k = Float.parseFloat(prop("k", "0.0001"));
+                  }
+                  matrix.getValues(v);
+                  float s = v[Matrix.MSCALE_X];
+                  String name = String.valueOf(sc);
+                  if (name.contains("Wallpaper")) return;
+                  if (seen.add(name) || (s < 0.999f && logged < 300)) {
+                      logged++;
+                      XposedBridge.log(TAG + name + " scale=" + s + " x=" + v[Matrix.MTRANS_X] + " y=" + v[Matrix.MTRANS_Y]);
+                  }
+                  if (mode == 0 || s <= 0.05f) return;
+                  float t = Math.max(0f, Math.min(1f, (s - 0.15f) / 0.85f));
+                  float bend = s >= 0.995f ? 0f : (float) Math.sin(Math.PI * t);
+                  if (mode == 1 && persp != null) {
+                      persp.invoke(tx, sc, k * bend, k * bend);
+                  } else if (mode == 2 && deform != null) {
+                      if (bend == 0f) {
+                          if (stop != null) stop.invoke(tx, sc);
+                      } else {
+                          deform.invoke(tx, sc, style, type, bend, 0f, 0, 1f);
+                      }
+                  }
+              }
+          }
+          EOF
+          mkdir -p stubs/de/robv/android/xposed
+          cat > stubs/de/robv/android/xposed/IXposedHookLoadPackage.java <<'EOF'
+          package de.robv.android.xposed;
+          import de.robv.android.xposed.callbacks.XC_LoadPackage;
+          public interface IXposedHookLoadPackage { void handleLoadPackage(XC_LoadPackage.LoadPackageParam p) throws Throwable; }
+          EOF
+          mkdir -p stubs/de/robv/android/xposed
+          cat > stubs/de/robv/android/xposed/XC_MethodHook.java <<'EOF'
+          package de.robv.android.xposed;
+          public abstract class XC_MethodHook {
+            protected void beforeHookedMethod(MethodHookParam p) throws Throwable {}
+            protected void afterHookedMethod(MethodHookParam p) throws Throwable {}
+            public static class MethodHookParam { public Object thisObject; public Object[] args; }
+            public class Unhook {}
+          }
+          EOF
+          mkdir -p stubs/de/robv/android/xposed
+          cat > stubs/de/robv/android/xposed/XposedBridge.java <<'EOF'
+          package de.robv.android.xposed;
+          public final class XposedBridge {
+            public static void log(String s) {}
+            public static XC_MethodHook.Unhook hookMethod(java.lang.reflect.Member m, XC_MethodHook h) { return null; }
+          }
+          EOF
+          mkdir -p stubs/de/robv/android/xposed/callbacks
+          cat > stubs/de/robv/android/xposed/callbacks/XC_LoadPackage.java <<'EOF'
+          package de.robv.android.xposed.callbacks;
+          public abstract class XC_LoadPackage {
+            public static final class LoadPackageParam { public String packageName; public ClassLoader classLoader; }
+          }
+          EOF
+          mkdir -p .
+          cat > AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="me.qian.animtest">
+            <application android:label="动画测试">
+              <meta-data android:name="xposedmodule" android:value="true"/>
+              <meta-data android:name="xposeddescription" android:value="应用打开形变测试"/>
+              <meta-data android:name="xposedminversion" android:value="93"/>
+            </application>
+          </manifest>
+          EOF
+          mkdir -p assets
+          cat > assets/xposed_init <<'EOF'
+          me.qian.animtest.Hook
+          EOF
+          BT=$ANDROID_HOME/build-tools/$(ls $ANDROID_HOME/build-tools | sort -V | tail -1)
+          JAR=$ANDROID_HOME/platforms/$(ls $ANDROID_HOME/platforms | grep -E '^android-[0-9]+$' | sort -V | tail -1)/android.jar
+          mkdir -p stubs_out classes dex
+          javac -source 11 -target 11 -d stubs_out $(find stubs -name '*.java')
+          javac -source 11 -target 11 -cp $JAR:stubs_out -d classes $(find src -name '*.java')
+          $BT/d8 --lib $JAR --classpath stubs_out --min-api 30 --output dex $(find classes -name '*.class')
+          $BT/aapt2 link -o unsigned.apk -I $JAR --manifest AndroidManifest.xml -A assets --min-sdk-version 30 --target-sdk-version 34 --version-code 1 --version-name 1.0
+          (cd dex && zip -q ../unsigned.apk classes.dex)
+          $BT/zipalign -f 4 unsigned.apk aligned.apk
+          keytool -genkeypair -keystore k.jks -storepass android -keypass android -alias a -keyalg RSA -keysize 2048 -validity 10000 -dname CN=test
+          $BT/apksigner sign --ks k.jks --ks-pass pass:android --out AnimTest.apk aligned.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AnimTest
+          path: AnimTest.apk
